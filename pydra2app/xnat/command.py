@@ -431,9 +431,8 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
             )
 
         else:
-            if not self.assessor_outputs or self.operates_on not in (
-                MedImage.subject,
-                MedImage.dataset,
+            if self.operates_on not in (MedImage.subject, MedImage.dataset) or (
+                self.operates_on == MedImage.subject and not self.assessor_outputs
             ):
                 raise NotImplementedError(
                     "Wrapper currently only supports session-level pipelines "
