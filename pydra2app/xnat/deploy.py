@@ -3,7 +3,8 @@ import time
 import logging
 import json
 import xnat
-from .assessors import prepare_assessor_command
+from .assessors import prepare_assessor_command, supports_assessors
+from .visibility import check_project_resource_outputs
 from pydra2app.core.exceptions import Pydra2AppError
 from pydra2app.core.utils import extract_file_from_docker_image
 
@@ -150,6 +151,12 @@ def launch_cs_command(
         the status of the completed workflow
     out_str : str
         stdout and stderr from the workflow run
+
+    Raises
+    ------
+    ProtectedProjectOutputsError
+        if a dataset-level command would write its outputs to the project-level
+        resources of a protected project, where all XNAT users can see them
     """
     if isinstance(command_id_or_name, int):
         command_json = xlogin.get(f"/xapi/commands/{command_id_or_name}").json()
@@ -196,6 +203,10 @@ def launch_cs_command(
                 f"({subject_id}) ID"
             )
         root_uri = project_uri
+        uses_assessors = "--assessor-outputs" in command_json.get("command-line", "")
+        if not (uses_assessors and supports_assessors(xlogin)):
+            # Fail before launching, the container also checks before running
+            check_project_resource_outputs(xlogin, project_id, cmd_name)
     else:
         raise ValueError(
             f"Unrecognised root wrapper input '{root}' for command '{cmd_name}'"

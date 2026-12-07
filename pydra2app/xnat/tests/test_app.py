@@ -423,6 +423,10 @@ def test_xnat_cs_non_session_pipeline(
     )
 
     bp.make_dataset(dataset_id=project_id, store=xnat_repository, name="")
+    # New projects are protected by default, where dataset-level outputs are refused
+    # as project-level resources are visible to all users (see test_visibility.py)
+    with xnat_repository.connection as xlogin:
+        xlogin.put(f"/data/projects/{project_id}/accessibility/private")
 
     fnames = ["file1.txt", "file2.txt"]
     duplicates = 2

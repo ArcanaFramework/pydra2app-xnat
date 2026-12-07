@@ -54,4 +54,7 @@ def cs_entrypoint(
 
         execute_with_assessor(selected, address, **kwargs)
     else:
+        from ..visibility import check_dataset_outputs
+
+        check_dataset_outputs(selected, address)
         selected.execute(address, **kwargs)
