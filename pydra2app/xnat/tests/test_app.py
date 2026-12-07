@@ -394,3 +394,117 @@ def test_multi_command(xnat_repository: Xnat, tmp_path: Path, run_prefix) -> Non
             with open(item) as f:
                 contents = f.read()
             assert contents == expected_contents
+
+
+@pytest.mark.parametrize("internal_upload", [False, True], ids=["api", "internal"])
+def test_xnat_cs_dataset_pipeline(
+    xnat_repository: Xnat, tmp_path: Path, run_prefix: str, internal_upload: bool
+) -> None:
+    """Tests a dataset-level (i.e. project-wide) command, without assessor outputs,
+    end-to-end through the container service: the command is launched against the
+    project rather than a session, takes its inputs from project-level resources and
+    writes its output back to a project-level resource"""
+
+    bp = TestXnatDatasetBlueprint(dim_lengths=[1, 1, 2], scans=[])
+
+    upload_method = "internal" if internal_upload else "api"
+    project_id = (
+        run_prefix + "dsetcmd" + upload_method + str(hex(random.getrandbits(16)))[2:]
+    )
+
+    bp.make_dataset(dataset_id=project_id, store=xnat_repository, name="")
+
+    fnames = ["file1.txt", "file2.txt"]
+    duplicates = 2
+
+    test_spec = {
+        "name": run_prefix + "test_dataset_command_" + upload_method,
+        "title": "a test image for dataset-level commands",
+        "commands": {
+            "concatenate": dict(
+                task="frametree.testing.tasks:Concatenate",
+                operates_on=MedImage.dataset.tostr(),
+                configuration={"duplicates": duplicates},
+                internal_upload=internal_upload,
+            ),
+        },
+        "version": "1.0",
+        "packages": {
+            "pip": [  # Ensure that development packages are installed if present
+                "fileformats",
+                "fileformats-extras",
+                "fileformats-medimage",
+                "fileformats-medimage-extras",
+                "frametree",
+                "frametree-xnat",
+                "pydra",
+                "pydra2app",
+                "pydra2app-xnat",
+            ],
+        },
+        "authors": [{"name": "Some One", "email": "some.one@an.email.org"}],
+        "docs": {
+            "info_url": "http://concatenate.readthefakedocs.io",
+        },
+    }
+
+    app = XnatApp.load(test_spec)
+
+    app.make(
+        build_dir=tmp_path / "build-dir",
+        pydra2app_install_extras=["test"],
+        use_local_packages=True,
+        for_localhost=True,
+    )
+
+    launch_inputs = {
+        "in_file1": "file1",
+        "in_file2": "file2",
+        "pydra2app_flags": "--save-frameset",
+    }
+    if not internal_upload:
+        launch_inputs["out_file"] = "out_file"
+
+    xnat_command = app.command("concatenate").make_json()
+    assert xnat_command["xnat"][0]["contexts"] == ["xnat:projectData"]
+
+    with xnat_repository.connection as xlogin:
+
+        xproject = xlogin.projects[project_id]
+
+        # Add the inputs as project-level resources
+        for fname in fnames:
+            src_path = tmp_path / fname
+            src_path.write_text(fname)
+            xresource = xlogin.classes.ResourceCatalog(
+                parent=xproject, label=fname.split(".")[0], format="text/plain"
+            )
+            xresource.upload(str(src_path), fname)
+
+        workflow_id, status, out_str = install_and_launch_xnat_cs_command(
+            command_json=xnat_command,
+            project_id=project_id,
+            inputs=launch_inputs,
+            xlogin=xlogin,
+        )
+
+        assert status == "Complete", f"Workflow {workflow_id} failed.\n{out_str}"
+
+        xproject.clearcache()
+        assert "out_file" in xproject.resources, sorted(xproject.resources)
+
+        out_dir = tmp_path / "downloaded"
+        out_dir.mkdir()
+        xout_files = list(xproject.resources["out_file"].files.values())
+        assert len(xout_files) == 1
+        out_path = out_dir / "out_file.txt"
+        xout_files[0].download(str(out_path))
+        assert out_path.read_text() == "\n".join(fnames * duplicates)
+
+        # Check the command ran once against the project, rather than against (and
+        # writing outputs to) each of its sessions
+        for xsession in xproject.experiments.values():
+            assert not list(xsession.resources), (
+                f"Unexpected resources found in session {xsession.label}: "
+                f"{list(xsession.resources)}"
+            )

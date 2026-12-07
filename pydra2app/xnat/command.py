@@ -34,6 +34,18 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
     # Hard-code the axes of XNAT commands to be medimage
     AXES: ty.Optional[ty.Type[Axes]] = MedImage
 
+    # Name of the wrapper's external input for the XNAT object the command is
+    # launched against, which is also the "root" in Container Service launch URLs
+    XNAT_ROOT_INPUTS = {
+        MedImage.session: "SESSION",
+        MedImage.subject: "SUBJECT",
+        MedImage.dataset: "PROJECT",
+    }
+
+    @property
+    def xnat_root_input(self) -> str:
+        return self.XNAT_ROOT_INPUTS[self.operates_on]
+
     def make_json(self) -> ty.Dict[str, ty.Any]:
         """Constructs the XNAT CS "command" JSON config, which specifies how XNAT
         should handle the containerised pipeline
@@ -260,7 +272,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                         "name": f"{sink.name}-resource",
                         "accepts-command-output": sink.name,
                         "via-wrapup-command": None,
-                        "as-a-child-of": "SESSION",
+                        "as-a-child-of": self.xnat_root_input,
                         "type": "Resource",
                         # Shame that the "label" sink is fixed, would be good to append
                         # the "dataset_name" to it as we do in the API put. Might be worth
@@ -435,11 +447,12 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                 self.operates_on == MedImage.subject and not self.assessor_outputs
             ):
                 raise NotImplementedError(
-                    "Wrapper currently only supports session-level pipelines "
-                    "unless assessor_outputs is enabled"
+                    "Wrapper currently only supports session- and dataset-level "
+                    "pipelines, or subject-level pipelines with assessor_outputs "
+                    f"enabled (not {self.operates_on})"
                 )
             is_subject = self.operates_on == MedImage.subject
-            parent = "SUBJECT" if is_subject else "PROJECT"
+            parent = self.xnat_root_input
             cmd_json["xnat"][0]["contexts"] = [
                 "xnat:subjectData" if is_subject else "xnat:projectData"
             ]
