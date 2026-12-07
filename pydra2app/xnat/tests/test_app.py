@@ -397,19 +397,29 @@ def test_multi_command(xnat_repository: Xnat, tmp_path: Path, run_prefix) -> Non
 
 
 @pytest.mark.parametrize("internal_upload", [False, True], ids=["api", "internal"])
-def test_xnat_cs_dataset_pipeline(
-    xnat_repository: Xnat, tmp_path: Path, run_prefix: str, internal_upload: bool
+@pytest.mark.parametrize("level", ["dataset", "subject"])
+def test_xnat_cs_non_session_pipeline(
+    xnat_repository: Xnat,
+    tmp_path: Path,
+    run_prefix: str,
+    level: str,
+    internal_upload: bool,
 ) -> None:
-    """Tests a dataset-level (i.e. project-wide) command, without assessor outputs,
-    end-to-end through the container service: the command is launched against the
-    project rather than a session, takes its inputs from project-level resources and
-    writes its output back to a project-level resource"""
+    """Tests dataset-level (i.e. project-wide) and subject-level commands, without
+    assessor outputs, end-to-end through the container service: the command is
+    launched against the project or a subject rather than a session, takes its inputs
+    from resources on that object and writes its output back to a resource on it"""
 
+    # 1 visit, 1 group and 2 members, i.e. 2 subjects with a session each
     bp = TestXnatDatasetBlueprint(dim_lengths=[1, 1, 2], scans=[])
 
     upload_method = "internal" if internal_upload else "api"
     project_id = (
-        run_prefix + "dsetcmd" + upload_method + str(hex(random.getrandbits(16)))[2:]
+        run_prefix
+        + level[:4]
+        + "cmd"
+        + upload_method
+        + str(hex(random.getrandbits(16)))[2:]
     )
 
     bp.make_dataset(dataset_id=project_id, store=xnat_repository, name="")
@@ -418,12 +428,12 @@ def test_xnat_cs_dataset_pipeline(
     duplicates = 2
 
     test_spec = {
-        "name": run_prefix + "test_dataset_command_" + upload_method,
-        "title": "a test image for dataset-level commands",
+        "name": run_prefix + f"test_{level}_command_" + upload_method,
+        "title": f"a test image for {level}-level commands",
         "commands": {
             "concatenate": dict(
                 task="frametree.testing.tasks:Concatenate",
-                operates_on=MedImage.dataset.tostr(),
+                operates_on=getattr(MedImage, level).tostr(),
                 configuration={"duplicates": duplicates},
                 internal_upload=internal_upload,
             ),
@@ -457,27 +467,42 @@ def test_xnat_cs_dataset_pipeline(
         for_localhost=True,
     )
 
+    # Resources on projects and subjects are treated as derivatives by FrameTree, so
+    # they are matched with a '@' suffix (i.e. the default, unnamed dataset)
     launch_inputs = {
-        "in_file1": "file1",
-        "in_file2": "file2",
+        "in_file1": "file1@",
+        "in_file2": "file2@",
         "pydra2app_flags": "--save-frameset",
     }
-    if not internal_upload:
+    command = app.command("concatenate")
+    # Subject-level commands fall back to API upload even when internal upload is set
+    assert command.uses_internal_upload == (internal_upload and level != "subject")
+    if not command.uses_internal_upload:
         launch_inputs["out_file"] = "out_file"
 
-    xnat_command = app.command("concatenate").make_json()
-    assert xnat_command["xnat"][0]["contexts"] == ["xnat:projectData"]
+    xnat_command = command.make_json()
+    assert xnat_command["xnat"][0]["contexts"] == [
+        "xnat:projectData" if level == "dataset" else "xnat:subjectData"
+    ]
 
     with xnat_repository.connection as xlogin:
 
         xproject = xlogin.projects[project_id]
+        launch_kwargs = {}
+        if level == "dataset":
+            xtarget = xproject
+        else:
+            xsubjects = sorted(xproject.subjects.values(), key=lambda s: s.label)
+            assert len(xsubjects) == 2
+            xtarget = xsubjects[0]
+            launch_kwargs["subject_id"] = xtarget.label
 
-        # Add the inputs as project-level resources
+        # Add the inputs as resources of the object the command is launched against
         for fname in fnames:
             src_path = tmp_path / fname
             src_path.write_text(fname)
             xresource = xlogin.classes.ResourceCatalog(
-                parent=xproject, label=fname.split(".")[0], format="text/plain"
+                parent=xtarget, label=fname.split(".")[0], format="text/plain"
             )
             xresource.upload(str(src_path), fname)
 
@@ -486,25 +511,34 @@ def test_xnat_cs_dataset_pipeline(
             project_id=project_id,
             inputs=launch_inputs,
             xlogin=xlogin,
+            **launch_kwargs,
         )
 
         assert status == "Complete", f"Workflow {workflow_id} failed.\n{out_str}"
 
-        xproject.clearcache()
-        assert "out_file" in xproject.resources, sorted(xproject.resources)
+        xtarget.clearcache()
+        assert "out_file" in xtarget.resources, sorted(xtarget.resources)
 
         out_dir = tmp_path / "downloaded"
         out_dir.mkdir()
-        xout_files = list(xproject.resources["out_file"].files.values())
+        xout_files = list(xtarget.resources["out_file"].files.values())
         assert len(xout_files) == 1
         out_path = out_dir / "out_file.txt"
         xout_files[0].download(str(out_path))
         assert out_path.read_text() == "\n".join(fnames * duplicates)
 
-        # Check the command ran once against the project, rather than against (and
-        # writing outputs to) each of its sessions
+        # Check the command ran once against the target object, rather than against
+        # (and writing outputs to) each of the sessions (or other subjects) under it
         for xsession in xproject.experiments.values():
+            xsession.clearcache()
             assert not list(xsession.resources), (
                 f"Unexpected resources found in session {xsession.label}: "
                 f"{list(xsession.resources)}"
+            )
+        if level == "subject":
+            xother = xsubjects[1]
+            xother.clearcache()
+            assert not list(xother.resources), (
+                f"Unexpected resources found in subject {xother.label}: "
+                f"{list(xother.resources)}"
             )

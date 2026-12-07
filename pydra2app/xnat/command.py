@@ -46,6 +46,13 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
     def xnat_root_input(self) -> str:
         return self.XNAT_ROOT_INPUTS[self.operates_on]
 
+    @property
+    def uses_internal_upload(self) -> bool:
+        """Whether outputs are uploaded by the container service's internal uploader.
+        Subject-level commands always fall back to the API, as the container service
+        can't mount subjects (so their inputs are already retrieved via the API too)"""
+        return self.internal_upload and self.operates_on != MedImage.subject
+
     def make_json(self) -> ty.Dict[str, ty.Any]:
         """Constructs the XNAT CS "command" JSON config, which specifies how XNAT
         should handle the containerised pipeline
@@ -238,6 +245,13 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
     def add_output_fields(self, cmd_json: ty.Dict[str, ty.Any]) -> ty.List[str]:
 
         input_names = [i["name"] for i in cmd_json["inputs"]]
+        if self.internal_upload and not self.uses_internal_upload:
+            logger.info(
+                "Outputs of %s-level command '%s' will be uploaded via the API, as "
+                "internal upload isn't supported at that level",
+                self.operates_on,
+                self.name,
+            )
         # Set up output handlers and arguments
         cmd_args = []
         for sink in self.sinks:
@@ -256,7 +270,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                 + sink.help
             )
             # Set the path to the
-            if self.internal_upload and not is_optional(sink.type):
+            if self.uses_internal_upload and not is_optional(sink.type):
                 cmd_json["outputs"].append(
                     {
                         "name": sink.name,
@@ -309,7 +323,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                     + self._env_var_arg(cmd_json, "OUTPUT", sink.name, replacement_key)
                 )
 
-        if self.internal_upload:
+        if self.uses_internal_upload:
             cmd_args.append("--internal-upload")
 
         return cmd_args
@@ -443,13 +457,10 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
             )
 
         else:
-            if self.operates_on not in (MedImage.subject, MedImage.dataset) or (
-                self.operates_on == MedImage.subject and not self.assessor_outputs
-            ):
+            if self.operates_on not in (MedImage.subject, MedImage.dataset):
                 raise NotImplementedError(
-                    "Wrapper currently only supports session- and dataset-level "
-                    "pipelines, or subject-level pipelines with assessor_outputs "
-                    f"enabled (not {self.operates_on})"
+                    "Wrapper currently only supports session-, subject- and "
+                    f"dataset-level pipelines (not {self.operates_on})"
                 )
             is_subject = self.operates_on == MedImage.subject
             parent = self.xnat_root_input
