@@ -394,3 +394,155 @@ def test_multi_command(xnat_repository: Xnat, tmp_path: Path, run_prefix) -> Non
             with open(item) as f:
                 contents = f.read()
             assert contents == expected_contents
+
+
+@pytest.mark.parametrize("internal_upload", [False, True], ids=["api", "internal"])
+@pytest.mark.parametrize("level", ["dataset", "subject"])
+def test_xnat_cs_non_session_pipeline(
+    xnat_repository: Xnat,
+    tmp_path: Path,
+    run_prefix: str,
+    level: str,
+    internal_upload: bool,
+) -> None:
+    """Tests dataset-level (i.e. project-wide) and subject-level commands, without
+    assessor outputs, end-to-end through the container service: the command is
+    launched against the project or a subject rather than a session, takes its inputs
+    from resources on that object and writes its output back to a resource on it"""
+
+    # 1 visit, 1 group and 2 members, i.e. 2 subjects with a session each
+    bp = TestXnatDatasetBlueprint(dim_lengths=[1, 1, 2], scans=[])
+
+    upload_method = "internal" if internal_upload else "api"
+    project_id = (
+        run_prefix
+        + level[:4]
+        + "cmd"
+        + upload_method
+        + str(hex(random.getrandbits(16)))[2:]
+    )
+
+    bp.make_dataset(dataset_id=project_id, store=xnat_repository, name="")
+    # New projects are protected by default, where dataset-level outputs are refused
+    # as project-level resources are visible to all users (see test_visibility.py)
+    with xnat_repository.connection as xlogin:
+        xlogin.put(f"/data/projects/{project_id}/accessibility/private")
+
+    fnames = ["file1.txt", "file2.txt"]
+    duplicates = 2
+
+    test_spec = {
+        "name": run_prefix + f"test_{level}_command_" + upload_method,
+        "title": f"a test image for {level}-level commands",
+        "commands": {
+            "concatenate": dict(
+                task="frametree.testing.tasks:Concatenate",
+                operates_on=getattr(MedImage, level).tostr(),
+                configuration={"duplicates": duplicates},
+                internal_upload=internal_upload,
+            ),
+        },
+        "version": "1.0",
+        "packages": {
+            "pip": [  # Ensure that development packages are installed if present
+                "fileformats",
+                "fileformats-extras",
+                "fileformats-medimage",
+                "fileformats-medimage-extras",
+                "frametree",
+                "frametree-xnat",
+                "pydra",
+                "pydra2app",
+                "pydra2app-xnat",
+            ],
+        },
+        "authors": [{"name": "Some One", "email": "some.one@an.email.org"}],
+        "docs": {
+            "info_url": "http://concatenate.readthefakedocs.io",
+        },
+    }
+
+    app = XnatApp.load(test_spec)
+
+    app.make(
+        build_dir=tmp_path / "build-dir",
+        pydra2app_install_extras=["test"],
+        use_local_packages=True,
+        for_localhost=True,
+    )
+
+    # Resources on projects and subjects are treated as derivatives by FrameTree, so
+    # they are matched with a '@' suffix (i.e. the default, unnamed dataset)
+    launch_inputs = {
+        "in_file1": "file1@",
+        "in_file2": "file2@",
+        "pydra2app_flags": "--save-frameset",
+    }
+    command = app.command("concatenate")
+    # Subject-level commands fall back to API upload even when internal upload is set
+    assert command.uses_internal_upload == (internal_upload and level != "subject")
+    if not command.uses_internal_upload:
+        launch_inputs["out_file"] = "out_file"
+
+    xnat_command = command.make_json()
+    assert xnat_command["xnat"][0]["contexts"] == [
+        "xnat:projectData" if level == "dataset" else "xnat:subjectData"
+    ]
+
+    with xnat_repository.connection as xlogin:
+
+        xproject = xlogin.projects[project_id]
+        launch_kwargs = {}
+        if level == "dataset":
+            xtarget = xproject
+        else:
+            xsubjects = sorted(xproject.subjects.values(), key=lambda s: s.label)
+            assert len(xsubjects) == 2
+            xtarget = xsubjects[0]
+            launch_kwargs["subject_id"] = xtarget.label
+
+        # Add the inputs as resources of the object the command is launched against
+        for fname in fnames:
+            src_path = tmp_path / fname
+            src_path.write_text(fname)
+            xresource = xlogin.classes.ResourceCatalog(
+                parent=xtarget, label=fname.split(".")[0], format="text/plain"
+            )
+            xresource.upload(str(src_path), fname)
+
+        workflow_id, status, out_str = install_and_launch_xnat_cs_command(
+            command_json=xnat_command,
+            project_id=project_id,
+            inputs=launch_inputs,
+            xlogin=xlogin,
+            **launch_kwargs,
+        )
+
+        assert status == "Complete", f"Workflow {workflow_id} failed.\n{out_str}"
+
+        xtarget.clearcache()
+        assert "out_file" in xtarget.resources, sorted(xtarget.resources)
+
+        out_dir = tmp_path / "downloaded"
+        out_dir.mkdir()
+        xout_files = list(xtarget.resources["out_file"].files.values())
+        assert len(xout_files) == 1
+        out_path = out_dir / "out_file.txt"
+        xout_files[0].download(str(out_path))
+        assert out_path.read_text() == "\n".join(fnames * duplicates)
+
+        # Check the command ran once against the target object, rather than against
+        # (and writing outputs to) each of the sessions (or other subjects) under it
+        for xsession in xproject.experiments.values():
+            xsession.clearcache()
+            assert not list(xsession.resources), (
+                f"Unexpected resources found in session {xsession.label}: "
+                f"{list(xsession.resources)}"
+            )
+        if level == "subject":
+            xother = xsubjects[1]
+            xother.clearcache()
+            assert not list(xother.resources), (
+                f"Unexpected resources found in subject {xother.label}: "
+                f"{list(xother.resources)}"
+            )

@@ -150,14 +150,22 @@ def install_command(
 
 COMMAND_NAME the name of the command to launch
 
-PROJECT_ID of the project to launch the command on
+PROJECT_ID of the project to launch the command on. Dataset-level commands are
+launched against the project itself
 
-SESSION_ID of the session to launch the command on
+SESSION_ID of the session to launch the command on (session-level commands only)
 """,
 )  # type: ignore[misc]
 @click.argument("command_name", type=str)
 @click.argument("project_id", type=str)
-@click.argument("session_id", type=str)
+@click.argument("session_id", type=str, required=False, default=None)
+@click.option(
+    "--subject",
+    "subject_id",
+    type=str,
+    default=None,
+    help="ID of the subject to launch subject-level commands on",
+)
 @click.option(
     "--input",
     "inputs",
@@ -203,7 +211,8 @@ SESSION_ID of the session to launch the command on
 def launch_command(
     command_name: str,
     project_id: str,
-    session_id: str,
+    session_id: ty.Optional[str],
+    subject_id: ty.Optional[str],
     inputs: ty.List[ty.Tuple[str, str]],
     timeout: int,
     poll_interval: int,
@@ -228,15 +237,22 @@ def launch_command(
             command_name,
             project_id=project_id,
             session_id=session_id,
+            subject_id=subject_id,
             inputs=inputs_dict,
             timeout=timeout,
             poll_interval=poll_interval,
             xlogin=xlogin,
         )
 
+    if session_id:
+        target = f"'{session_id}' session in "
+    elif subject_id:
+        target = f"'{subject_id}' subject in "
+    else:
+        target = ""
     click.echo(
-        f"Successfully launched the '{command_name}' pipeline on '{session_id}' session "
-        f"in '{project_id}' project on '{server}'"
+        f"Successfully launched the '{command_name}' pipeline on {target}"
+        f"'{project_id}' project on '{server}'"
     )
 
 

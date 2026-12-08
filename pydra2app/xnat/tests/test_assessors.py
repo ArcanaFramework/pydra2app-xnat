@@ -953,3 +953,27 @@ def test_live_container_service_wrapper(frequency):
             max(containers, key=lambda item: item["id"])["env"]["XNAT_WORKFLOW_ID"]
             == launched["workflow-id"]
         )
+
+
+def test_runtime_on_older_xnat_refuses_protected_project_resources(
+    tmp_path, monkeypatch
+):
+    """Without dynamic assessors, dataset-level outputs fall back to project-level
+    resources, which all users can see on protected projects"""
+    from pydra2app.xnat.visibility import ProtectedProjectOutputsError
+
+    command = make_app(operates_on="medimage/dataset").command("test-command")
+    store = AssessorOutputStore(
+        server="https://unused.example", user=None, password=None, cache_dir=tmp_path
+    )
+    session = SimpleNamespace(get=lambda path, **kwargs: response(text="protected"))
+    monkeypatch.setattr(AssessorOutputStore, "connect", lambda self: session)
+    monkeypatch.setattr(AssessorOutputStore, "disconnect", lambda self, session: None)
+    with (
+        patch("pydra2app.xnat.assessor_runtime.Store.load", return_value=store),
+        patch("pydra2app.xnat.assessor_runtime.supports_assessors", return_value=False),
+        patch.object(type(command), "execute") as execute,
+    ):
+        with pytest.raises(ProtectedProjectOutputsError):
+            execute_with_assessor(command, "xnat-cs//PROJECT", work_dir=tmp_path)
+    execute.assert_not_called()

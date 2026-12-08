@@ -3,7 +3,8 @@ import time
 import logging
 import json
 import xnat
-from .assessors import prepare_assessor_command
+from .assessors import prepare_assessor_command, supports_assessors
+from .visibility import check_project_resource_outputs
 from pydra2app.core.exceptions import Pydra2AppError
 from pydra2app.core.utils import extract_file_from_docker_image
 
@@ -102,30 +103,41 @@ def install_cs_command(
 
 
 def launch_cs_command(
-    command_id_or_name: ty.Union[int, str],
+    command_id_or_name: int | str,
     project_id: str,
-    session_id: str,
-    inputs: ty.Dict[str, str],
+    inputs: dict[str, ty.Any],
     xlogin: xnat.XNATSession,
+    session_id: str | None = None,
+    subject_id: str | None = None,
     timeout: int = 1000,  # seconds
     poll_interval: int = 10,  # seconds
-) -> ty.Tuple[int, str, str]:
-    """Installs a new command for the XNAT container service and lanches it on
-    the specified session.
+) -> tuple[int, str, str]:
+    """Launches an installed XNAT container service command and waits for it to
+    complete.
+
+    The XNAT object the command is launched against is determined by the "root"
+    external input of the command's wrapper (i.e. by the frequency the command
+    operates on): a session for session-level commands, a subject for subject-level
+    commands and the project itself for dataset-level commands.
 
     Parameters
     ----------
-    command_id_or_name : ty.Union[int, str]
+    command_id_or_name : int | str
         the ID (int) or name of the command to launch, or the name of the image containing
         the command (assumed if name includes ':' or '/' characters)
     project_id : str
-        ID of the project to enable the command for
-    session_id : str
-        ID of the session to launch the command on
-    inputs : ty.Dict[str, str]
+        ID of the project to launch the command in. Dataset-level commands are
+        launched against the project itself
+    inputs : dict[str, Any]
         Inputs passed to the pipeline at launch (i.e. typically through text fields in the CS launch UI)
     xlogin : xnat.XNATSession
         XnatPy connection to the XNAT server
+    session_id : str, optional
+        ID of the session to launch the command on, required for session-level
+        commands
+    subject_id : str, optional
+        ID of the subject to launch the command on, required for subject-level
+        commands
     timeout : int
         the time to wait for the pipeline to complete (seconds)
     poll_interval : int
@@ -139,6 +151,12 @@ def launch_cs_command(
         the status of the completed workflow
     out_str : str
         stdout and stderr from the workflow run
+
+    Raises
+    ------
+    ProtectedProjectOutputsError
+        if a dataset-level command would write its outputs to the project-level
+        resources of a protected project, where all XNAT users can see them
     """
     if isinstance(command_id_or_name, int):
         command_json = xlogin.get(f"/xapi/commands/{command_id_or_name}").json()
@@ -163,9 +181,37 @@ def launch_cs_command(
     cmd_id = command_json["id"]
     cmd_name = command_json["name"]
 
-    launch_json = {
-        "SESSION": f"/archive/projects/{project_id}/experiments/{session_id}"
-    }
+    root = _wrapper_root_input(command_json)
+    project_uri = f"/archive/projects/{project_id}"
+    if root == "SESSION":
+        if not session_id:
+            raise ValueError(
+                f"A session ID is required to launch session-level command '{cmd_name}'"
+            )
+        root_uri = f"{project_uri}/experiments/{session_id}"
+    elif root == "SUBJECT":
+        if not subject_id:
+            raise ValueError(
+                f"A subject ID is required to launch subject-level command '{cmd_name}'"
+            )
+        root_uri = f"{project_uri}/subjects/{subject_id}"
+    elif root == "PROJECT":
+        if session_id or subject_id:
+            raise ValueError(
+                f"Dataset-level command '{cmd_name}' is launched against the whole "
+                f"project, so cannot be given a session ({session_id}) or subject "
+                f"({subject_id}) ID"
+            )
+        root_uri = project_uri
+        uses_assessors = "--assessor-outputs" in command_json.get("command-line", "")
+        if not (uses_assessors and supports_assessors(xlogin)):
+            # Fail before launching, the container also checks before running
+            check_project_resource_outputs(xlogin, project_id, cmd_name)
+    else:
+        raise ValueError(
+            f"Unrecognised root wrapper input '{root}' for command '{cmd_name}'"
+        )
+    launch_json = {root: root_uri}
 
     provided_inputs = [k for k in inputs if k not in INTERNAL_INPUTS]
     input_names = [
@@ -191,7 +237,7 @@ def launch_cs_command(
     launch_json.update(inputs)
 
     launch_result = xlogin.post(
-        f"/xapi/projects/{project_id}/wrappers/{cmd_id}/root/SESSION/launch",
+        f"/xapi/projects/{project_id}/wrappers/{cmd_id}/root/{root}/launch",
         json=launch_json,
     ).json()
 
@@ -248,28 +294,26 @@ def launch_cs_command(
 def install_and_launch_xnat_cs_command(
     command_json: ty.Dict[str, ty.Any],
     project_id: str,
-    session_id: str,
     inputs: ty.Dict[str, str],
     xlogin: xnat.XNATSession,
     **kwargs: ty.Any,
 ) -> ty.Tuple[int, str, str]:
-    """Installs a new command for the XNAT container service and lanches it on
-    the specified session.
+    """Installs a new command for the XNAT container service, enables it for the
+    project and launches it (see `launch_cs_command`).
 
     Parameters
     ----------
     command_json : ty.Dict[str, Any]
         JSON that defines the XNAT command in the container service (see `generate_xnat_command`)
     project_id : str
-        ID of the project to enable the command for
-    session_id : str
-        ID of the session to launch the command on
+        ID of the project to enable and launch the command in
     inputs : ty.Dict[str, str]
         Inputs passed to the pipeline at launch (i.e. typically through text fields in the CS launch UI)
     xlogin : xnat.XNATSession
         XnatPy connection to the XNAT server
     **kwargs:
-        Keyword arguments passed directly through to 'launch_cs_command'
+        Keyword arguments passed directly through to 'launch_cs_command', e.g.
+        'session_id' for session-level commands
 
     Returns
     -------
@@ -288,11 +332,23 @@ def install_and_launch_xnat_cs_command(
     return launch_cs_command(
         cmd_id,
         project_id=project_id,
-        session_id=session_id,
         inputs=inputs,
         xlogin=xlogin,
         **kwargs,
     )
+
+
+def _wrapper_root_input(command_json: ty.Dict[str, ty.Any]) -> str:
+    """Returns the name of the external input of the command's (first) wrapper,
+    which is the "root" XNAT object (e.g. SESSION, SUBJECT or PROJECT) that the
+    command is launched against"""
+    try:
+        return str(command_json["xnat"][0]["external-inputs"][0]["name"])
+    except (KeyError, IndexError) as e:
+        raise ValueError(
+            f"Could not determine the root wrapper input of command "
+            f"'{command_json.get('name')}'"
+        ) from e
 
 
 # List of intermediatary states can pass through

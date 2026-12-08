@@ -18,6 +18,7 @@ from frametree.core.store import Store
 from pydra.utils.typing import is_optional
 
 from .assessor_store import AssessorOutputStore
+from .visibility import check_project_resource_outputs
 from .assessors import (
     AssessorError,
     _digest,
@@ -236,6 +237,9 @@ def execute_with_assessor(command: XnatCommand, address: str, **kwargs: ty.Any) 
         xlogin = store.connection
         if not supports_assessors(xlogin):
             logger.warning("XNAT < 1.10: using legacy output storage")
+            if command.operates_on == MedImage.dataset:
+                # Legacy storage of dataset-level outputs is in project resources
+                check_project_resource_outputs(xlogin, project, command.name)
             command.execute(address, **{**kwargs, "row_frequency": command.operates_on})
             return
         form_id = os.environ.get("PYDRA2APP_ASSESSOR_FORM")
