@@ -204,7 +204,7 @@ def execute_with_assessor(command: XnatCommand, address: str, **kwargs: ty.Any) 
         raise AssessorError(
             "Assessor outputs require session, subject or dataset frequency"
         )
-    if kwargs.get("internal_upload") or command.internal_upload:
+    if kwargs.get("internal_upload"):
         raise AssessorError("Assessor outputs cannot use internal_upload")
     raw_ids = kwargs.get("ids")
     ids: list[str]

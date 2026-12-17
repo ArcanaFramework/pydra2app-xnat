@@ -21,6 +21,7 @@ from pydra.utils.hash import hash_single
 from xnat.search import Query, SearchField
 
 from pydra2app.xnat import XnatApp
+from pydra2app.xnat.build_options import XnatBuildOptions
 from pydra2app.xnat.assessor_runtime import execute_with_assessor, finalise_assessor
 from pydra2app.xnat.assessor_store import AssessorOutputStore
 from pydra2app.xnat.assessors import (
@@ -77,13 +78,21 @@ def AssessorTask(
     return output, len(contents) * scale, bool(contents)
 
 
-def make_app(version="1.0", *, image_name="assessor-test", **command_kwargs):
+# The build options, as passed by 'pydra2app make xnat --assessor-outputs'
+ASSESSOR_OUTPUTS = XnatBuildOptions(assessor_outputs=True)
+
+
+def make_app(
+    version="1.0",
+    *,
+    image_name="assessor-test",
+    **command_kwargs,
+):
     return XnatApp.load(
         image_spec(
             {
                 "task": AssessorTask,
                 "operates_on": "medimage/session",
-                "assessor_outputs": True,
                 "sinks": ["out_file", "score", "passed"],
                 **command_kwargs,
             },
@@ -162,7 +171,7 @@ def test_generated_scalar_fields_and_stable_pipeline_identity():
         ("score", "number"),
         ("passed", "checkbox"),
     ]
-    document = command.make_json()
+    document = command.make_json(ASSESSOR_OUTPUTS)
     assert "--assessor-outputs" in document["command-line"]
     assert {"out_file", "score", "passed"} <= {
         item["name"] for item in document["inputs"]
@@ -224,7 +233,7 @@ def test_form_presents_results_before_readable_provenance_fields():
 )
 def test_frequency_definition_and_wrapper(frequency, base, context, external):
     command = make_app(operates_on="medimage/" + frequency).command("test-command")
-    document = command.make_json()
+    document = command.make_json(ASSESSOR_OUTPUTS)
     assert document["command-metadata"][METADATA_KEY]["extends"] == base
     wrapper = document["xnat"][0]
     assert wrapper["contexts"] == [context]
@@ -237,9 +246,11 @@ def test_frequency_definition_and_wrapper(frequency, base, context, external):
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_image_store_configuration_is_opt_in(tmp_path, enabled):
-    app = make_app(assessor_outputs=enabled)
+    app = make_app()
     app.save_store_config(
-        SimpleNamespace(run=lambda **kw: None, copy=lambda **kw: None), tmp_path
+        SimpleNamespace(run=lambda **kw: None, copy=lambda **kw: None),
+        tmp_path,
+        build_options=XnatBuildOptions(assessor_outputs=enabled),
     )
     contents = (tmp_path / "stores.yaml").read_text()
     assert ("AssessorOutputStore" in contents) is enabled
@@ -282,20 +293,20 @@ def test_legacy_outputs_do_not_prevent_assessor_execution(tmp_path):
     assert list(row.entries_dict) == [("source@", None)]
 
 
-@pytest.mark.parametrize(
-    "kwargs,message",
-    [
-        ({"internal_upload": True}, "internal_upload"),
-        ({"operates_on": "medimage/group"}, "frequency"),
-    ],
-)
-def test_unsupported_output_modes_fail_before_generating_a_command(kwargs, message):
-    with pytest.raises(AssessorError, match=message):
-        make_app(**kwargs).command("test-command").make_json()
+def test_unsupported_output_modes_fail_before_generating_a_command():
+    with pytest.raises(AssessorError, match="frequency"):
+        make_app(operates_on="medimage/group").command("test-command").make_json(
+            ASSESSOR_OUTPUTS
+        )
+
+
+def test_assessor_outputs_cannot_be_combined_with_internal_upload():
+    with pytest.raises(ValueError, match="can't be combined"):
+        XnatBuildOptions(assessor_outputs=True, internal_upload=True)
 
 
 def test_registration_and_reconciliation_are_idempotent():
-    document = make_app().command("test-command").make_json()
+    document = make_app().command("test-command").make_json(ASSESSOR_OUTPUTS)
     server = AssessorXnat()
     desired = [
         _DesiredPipeline(
@@ -314,7 +325,7 @@ def test_registration_and_reconciliation_are_idempotent():
 
 @pytest.mark.parametrize("change", ["schema", "help"])
 def test_new_form_revision_preserves_existing_form_and_updates_same_image(change):
-    document = make_app().command("test-command").make_json()
+    document = make_app().command("test-command").make_json(ASSESSOR_OUTPUTS)
     server = AssessorXnat()
 
     def desired(doc):
@@ -551,7 +562,7 @@ def test_colliding_output_labels_fail_before_creating_an_assessor(staged_assesso
 @pytest.mark.parametrize("version", ["1.9.3", "1.8.10"])
 def test_older_xnat_keeps_legacy_output_storage(version, caplog):
     server = AssessorXnat(version)
-    document = make_app().command("test-command").make_json()
+    document = make_app().command("test-command").make_json(ASSESSOR_OUTPUTS)
     prepared = prepare_assessor_command(server, document)
     assert prepared["environment-variables"]["PYDRA2APP_ASSESSOR_FORM"] == ""
     assert not server.forms and not server.schemas
@@ -559,7 +570,7 @@ def test_older_xnat_keeps_legacy_output_storage(version, caplog):
 
 
 def test_registration_permission_failure_does_not_install_command():
-    document = make_app().command("test-command").make_json()
+    document = make_app().command("test-command").make_json(ASSESSOR_OUTPUTS)
     server = AssessorXnat()
     denied = xnat.exceptions.XNATResponseError(
         "Site administrator required",
@@ -746,8 +757,13 @@ def test_live_assessor_pipeline(tmp_path, monkeypatch, frametree_home, frequency
             input_path = "input@"
             resource_segment = "/resources/"
             ids = ["P2A_SUBJ"] if frequency == "subject" else None
-        prepared = prepare_assessor_command(session, command.make_json())
-        assert prepare_assessor_command(session, command.make_json()) == prepared
+        prepared = prepare_assessor_command(
+            session, command.make_json(ASSESSOR_OUTPUTS)
+        )
+        assert (
+            prepare_assessor_command(session, command.make_json(ASSESSOR_OUTPUTS))
+            == prepared
+        )
         datatype = session.get(
             "/xapi/datatypes/" + quote(xsi_type(definition), safe="")
         ).json()
@@ -873,7 +889,7 @@ def test_live_container_service_wrapper(frequency):
     document = (
         make_app(operates_on="medimage/" + frequency)
         .command("test-command")
-        .make_json()
+        .make_json(ASSESSOR_OUTPUTS)
     )
     document["name"] += "." + frequency
     document["image"] = os.environ["PYDRA2APP_TEST_CS_IMAGE"]
@@ -977,3 +993,39 @@ def test_runtime_on_older_xnat_refuses_protected_project_resources(
         with pytest.raises(ProtectedProjectOutputsError):
             execute_with_assessor(command, "xnat-cs//PROJECT", work_dir=tmp_path)
     execute.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["assessor_outputs", "internal_upload"])
+def test_build_options_are_rejected_in_spec(option):
+    with pytest.raises(ValueError, match=f"'{option}'.*build option"):
+        XnatApp.load(
+            image_spec(
+                {
+                    "task": AssessorTask,
+                    "operates_on": "medimage/session",
+                    "sinks": ["out_file", "score", "passed"],
+                    option: True,
+                }
+            ),
+            name="assessor-test",
+            org="test",
+        )
+
+
+def test_command_json_without_assessor_outputs():
+    document = make_app().command("test-command").make_json()
+    assert "--assessor-outputs" not in document["command-line"]
+    assert "command-metadata" not in document
+
+
+def test_build_options_are_rejected_at_top_level_of_spec():
+    spec = image_spec(
+        {
+            "task": AssessorTask,
+            "operates_on": "medimage/session",
+            "sinks": ["out_file", "score", "passed"],
+        }
+    )
+    spec["assessor_outputs"] = True
+    with pytest.raises(ValueError, match="'assessor_outputs' is set in the spec"):
+        XnatApp.load(spec, name="assessor-test", org="test")
