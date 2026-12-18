@@ -112,7 +112,9 @@ def test_make_command_json_with_build_options(
         catch_exceptions=True,
     )
     assert result.exit_code == 2
-    assert "No such option: --internal-uplod" in result.output
+    # Click has changed this message format between versions ("No such option: --x" -> "No such option '--x'")
+    assert "No such option" in result.output
+    assert "--internal-uplod" in result.output
 
 
 def test_make_command_json(
