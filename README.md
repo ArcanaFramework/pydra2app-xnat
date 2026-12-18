@@ -65,15 +65,18 @@ Either way, project owners still enable commands for their own projects.
 
 ## Pipeline assessor outputs (XNAT 1.10+)
 
-Opt in per command, then rebuild the image:
+Assessor outputs are a build option rather than part of the spec, as they change
+where XNAT stores the results, not what the pipeline does. Enable them when building
+the images, and they apply to every command in them:
 
-```yaml
-commands:
-  concatenate:
-    task: frametree.testing.tasks:Concatenate
-    operates_on: medimage/session
-    assessor_outputs: true
+```console
+$ pydra2app make xnat <spec-dir> --assessor-outputs
 ```
+
+The XNAT build options, `--assessor-outputs` and `--internal-upload`, are listed by
+`pydra2app make xnat --help`. Specs that still set `assessor_outputs` or
+`internal_upload` are rejected, with a message saying to pass the option to `make`
+instead.
 
 `deploy-pipelines` and `install-command` register the type and form; this requires
 a site administrator. Pipeline runs use the launching user's project permissions.
@@ -101,8 +104,8 @@ forms and labels are not renamed. Default XNAT layouts are unchanged. Project
 results are searchable project assets, but XNAT 1.10 has no standard detail page
 for browsing their files.
 
-Commands without opt-in are unchanged. On XNAT older than 1.10, assessor outputs
-fall back to the existing storage behavior. `internal_upload` is not supported.
+Images built without the option are unchanged. On XNAT older than 1.10, assessor outputs
+fall back to the existing storage behavior. They can't be combined with `internal_upload`.
 Reading assessors as FrameTree derivatives is separate work in `frametree-xnat`.
 
 For Container Service REST launches, `root` must be the wrapper input name:

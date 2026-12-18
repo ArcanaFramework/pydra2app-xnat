@@ -10,6 +10,7 @@ from conftest import (
     access_dataset,
 )
 from frametree.xnat import Xnat
+from pydra2app.xnat.build_options import XnatBuildOptions
 from pydra2app.xnat.image import XnatApp
 from pydra2app.xnat.command import XnatCommand
 from pydra2app.xnat.deploy import (
@@ -184,7 +185,10 @@ def run_spec(
         spec["params"] = {}
     else:
         assert False, f"unrecognised request param '{task}'"
-    cmd_spec["internal_upload"] = upload_method == "internal"
+    # The build options, as passed to 'pydra2app make xnat'
+    spec["build_options"] = XnatBuildOptions(
+        internal_upload=upload_method == "internal"
+    )
     return spec
 
 
@@ -194,6 +198,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
 
     # Retrieve test dataset and build and command specs from fixtures
     build_spec = run_spec["build"]
+    build_options = run_spec["build_options"]
     dataset = run_spec["dataset"]
     params = run_spec["params"]
     blueprint = dataset.__annotations__["blueprint"]
@@ -205,6 +210,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
         pydra2app_install_extras=["test"],
         use_local_packages=True,
         for_localhost=True,
+        build_options=build_options,
     )
 
     # We manually set the command in the test XNAT instance as commands are
@@ -214,7 +220,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
     # socket there is no need to pull it.
 
     cmd = image_spec.command()
-    xnat_command = cmd.make_json()
+    xnat_command = cmd.make_json(build_options)
 
     launch_inputs = {}
 
@@ -235,7 +241,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
         "--logger pydra2app-xnat debug "
     )
 
-    if cmd.internal_upload:
+    if build_options.internal_upload:
         # If using internal upload, the output names are fixed
         output_values = {s: s for s in cmd.sink_names}
     else:
@@ -258,7 +264,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
 
         assert status == "Complete", f"Workflow {workflow_id} failed.\n{out_str}"
 
-        access_type = "direct" if cmd.internal_upload else "api"
+        access_type = "direct" if build_options.internal_upload else "api"
 
         assert f"via {access_type} access" in out_str.lower()
 
@@ -272,7 +278,7 @@ def test_xnat_cs_pipeline(xnat_repository: Xnat, run_spec: dict, work_dir: Path)
                 f.name.removeprefix("sub-subject_")
                 for f in test_xsession.resources[sinked_name].files
             )
-            if cmd.internal_upload:
+            if build_options.internal_upload:
                 reference = sorted(
                     d.rstrip("_sink.txt") + ".txt" for d in deriv.filenames
                 )
@@ -439,7 +445,6 @@ def test_xnat_cs_non_session_pipeline(
                 task="frametree.testing.tasks:Concatenate",
                 operates_on=getattr(MedImage, level).tostr(),
                 configuration={"duplicates": duplicates},
-                internal_upload=internal_upload,
             ),
         },
         "version": "1.0",
@@ -463,12 +468,16 @@ def test_xnat_cs_non_session_pipeline(
     }
 
     app = XnatApp.load(test_spec)
+    # internal_upload is a build option, as passed by
+    # 'pydra2app make xnat --internal-upload'
+    build_options = XnatBuildOptions(internal_upload=internal_upload)
 
     app.make(
         build_dir=tmp_path / "build-dir",
         pydra2app_install_extras=["test"],
         use_local_packages=True,
         for_localhost=True,
+        build_options=build_options,
     )
 
     # Resources on projects and subjects are treated as derivatives by FrameTree, so
@@ -480,11 +489,12 @@ def test_xnat_cs_non_session_pipeline(
     }
     command = app.command("concatenate")
     # Subject-level commands fall back to API upload even when internal upload is set
-    assert command.uses_internal_upload == (internal_upload and level != "subject")
-    if not command.uses_internal_upload:
+    uses_internal_upload = command.uses_internal_upload(build_options)
+    assert uses_internal_upload == (internal_upload and level != "subject")
+    if not uses_internal_upload:
         launch_inputs["out_file"] = "out_file"
 
-    xnat_command = command.make_json()
+    xnat_command = command.make_json(build_options)
     assert xnat_command["xnat"][0]["contexts"] == [
         "xnat:projectData" if level == "dataset" else "xnat:subjectData"
     ]

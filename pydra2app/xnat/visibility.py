@@ -73,9 +73,9 @@ def check_project_resource_outputs(
             f"Refusing to write the outputs of dataset-level command '{command_name}' "
             f"to project-level resources of '{project_id}', as it is a protected "
             "project, so its project-level resources are visible to all XNAT users. "
-            "Enable 'assessor_outputs' in the command specification to store them in "
-            "a project asset instead (requires XNAT 1.10+), or make the project "
-            "private"
+            "Build the image with '--assessor-outputs' to store "
+            "them in a project asset instead (requires XNAT 1.10+), or make the "
+            "project private"
         )
 
 

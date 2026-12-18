@@ -15,6 +15,7 @@ from frametree.core.utils import show_cli_trace
 
 from pydra2app.core.exceptions import Pydra2AppUnresolvedTaskError
 from pydra2app.xnat.cli.deploy import make_command_json
+from pydra2app.xnat.build_options import XnatBuildOptions
 from pydra2app.xnat.image import XnatApp
 
 # A task from a package that is published on PyPI (and therefore installable within the
@@ -69,6 +70,51 @@ def save_spec(spec: ty.Dict[str, ty.Any], spec_path: Path) -> Path:
     with open(spec_path, "w") as f:
         yaml.dump(spec, f)
     return spec_path
+
+
+def test_make_command_json_with_build_options(
+    work_dir: Path,
+    cli_runner: ty.Callable[..., ty.Any],
+) -> None:
+    """Build options passed to the CLI should be applied to the generated JSON, and
+    unrecognised ones rejected"""
+
+    spec_path = save_spec(
+        image_spec(deepcopy(CONCATENATE_COMMAND_SPEC)), work_dir / "test-image.yaml"
+    )
+    output_path = work_dir / "test-command.json"
+
+    result = cli_runner(
+        make_command_json,
+        [
+            str(spec_path),
+            "test-command",
+            str(output_path),
+            "--internal-upload",
+        ],
+    )
+    assert result.exit_code == 0, show_cli_trace(result)
+    with open(output_path) as f:
+        command_json = json.load(f)
+    assert command_json == XnatApp.load(spec_path).command("test-command").make_json(
+        XnatBuildOptions(internal_upload=True)
+    )
+    assert "--internal-upload" in command_json["command-line"]
+
+    result = cli_runner(
+        make_command_json,
+        [
+            str(spec_path),
+            "test-command",
+            str(output_path),
+            "--internal-uplod",
+        ],
+        catch_exceptions=True,
+    )
+    assert result.exit_code == 2
+    # Click has changed this message format between versions ("No such option: --x" -> "No such option '--x'")
+    assert "No such option" in result.output
+    assert "--internal-uplod" in result.output
 
 
 def test_make_command_json(
@@ -226,6 +272,9 @@ class TestUnresolvableTask:
         # The org is passed explicitly so the image reference in the generated JSON
         # doesn't depend on how it is saved within the spec
         assert f"--org {ORG}" in instructions[make_json_line]
+        # Build options are only passed on when they are set
+        assert "--assessor-outputs" not in instructions[make_json_line]
+        assert "--internal-upload" not in instructions[make_json_line]
 
         # The command JSON isn't available to be copied in or added to the label
         assert not (build_dir / "xnat_commands" / "test-command.json").exists()
@@ -235,6 +284,27 @@ class TestUnresolvableTask:
         with open(build_dir / "pydra2app-spec.yaml") as f:
             saved_spec = yaml.load(f, Loader=yaml.SafeLoader)
         assert saved_spec["commands"][0]["task"] == UNRESOLVABLE_TASK
+
+    def test_build_options_passed_to_command_json_generation(
+        self, unresolvable_app: XnatApp, work_dir: Path
+    ) -> None:
+        """The build options aren't saved in the spec copied into the image, so they
+        need to be passed to the command that generates the command JSON within it"""
+
+        build_dir = work_dir / "build"
+        build_dir.mkdir()
+
+        dockerfile = unresolvable_app.construct_dockerfile(
+            build_dir,
+            use_local_packages=True,
+            pypi_fallback=True,
+            build_options=XnatBuildOptions(assessor_outputs=True),
+        )
+        make_json_line = next(
+            ln for ln in dockerfile.render().splitlines() if "make-command-json" in ln
+        )
+        assert make_json_line.endswith(" --assessor-outputs")
+        assert "internal-upload" not in make_json_line
 
 
 @pytest.mark.skipif(

@@ -16,6 +16,8 @@ from pydra2app.core.command.base import ContainerCommand
 from pydra2app.core.exceptions import Pydra2AppUnresolvedTaskError
 from pydra2app.core.utils import logger
 
+from .build_options import XnatBuildOptions
+
 if ty.TYPE_CHECKING:
     from .image import XnatApp
 
@@ -28,8 +30,6 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
     # are initialised, and it needs to be set before the task is loaded (see
     # `App.can_defer_task`)
     image: XnatApp
-    internal_upload: bool = attrs.field(default=False)
-    assessor_outputs: bool = attrs.field(default=False)
 
     # Hard-code the axes of XNAT commands to be medimage
     AXES: ty.Optional[ty.Type[Axes]] = MedImage
@@ -46,16 +46,24 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
     def xnat_root_input(self) -> str:
         return self.XNAT_ROOT_INPUTS[self.operates_on]
 
-    @property
-    def uses_internal_upload(self) -> bool:
-        """Whether outputs are uploaded by the container service's internal uploader.
-        Subject-level commands always fall back to the API, as the container service
-        can't mount subjects (so their inputs are already retrieved via the API too)"""
-        return self.internal_upload and self.operates_on != MedImage.subject
+    def uses_internal_upload(self, build_options: XnatBuildOptions) -> bool:
+        """Whether outputs are uploaded by the container service's internal uploader,
+        when it is enabled by the build options. Subject-level commands always fall
+        back to the API, as the container service can't mount subjects (so their
+        inputs are already retrieved via the API too)"""
+        return build_options.internal_upload and self.operates_on != MedImage.subject
 
-    def make_json(self) -> ty.Dict[str, ty.Any]:
+    def make_json(
+        self, build_options: ty.Optional[XnatBuildOptions] = None
+    ) -> ty.Dict[str, ty.Any]:
         """Constructs the XNAT CS "command" JSON config, which specifies how XNAT
         should handle the containerised pipeline
+
+        Parameters
+        ----------
+        build_options : XnatBuildOptions, optional
+            options that configure how the image is built for XNAT, by default the
+            defaults of `XnatBuildOptions`
 
         Returns
         -------
@@ -76,22 +84,21 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                 f"{self.task}, can't be imported in the current environment"
             )
 
+        if build_options is None:
+            build_options = XnatBuildOptions()
+
         cmd_json = self.init_command_json()
 
-        if self.assessor_outputs:
-            from .assessors import METADATA_KEY, AssessorError, assessor_definition
+        if build_options.assessor_outputs:
+            from .assessors import METADATA_KEY, assessor_definition
 
-            if self.internal_upload:
-                raise AssessorError(
-                    "assessor_outputs cannot be combined with internal_upload"
-                )
             cmd_json["command-metadata"] = {METADATA_KEY: assessor_definition(self)}
 
         input_args = self.add_input_fields(cmd_json)
 
         param_args = self.add_parameter_fields(cmd_json)
 
-        output_args = self.add_output_fields(cmd_json)
+        output_args = self.add_output_fields(cmd_json, build_options)
 
         flag_arg = self.add_pydra2app_flags_field(cmd_json)
 
@@ -105,7 +112,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
             + param_args
             + xnat_input_args
             + ["--command", self.name, flag_arg]
-            + (["--assessor-outputs"] if self.assessor_outputs else []),
+            + (["--assessor-outputs"] if build_options.assessor_outputs else []),
         )
 
         return cmd_json
@@ -242,10 +249,13 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
 
         return cmd_args
 
-    def add_output_fields(self, cmd_json: ty.Dict[str, ty.Any]) -> ty.List[str]:
+    def add_output_fields(
+        self, cmd_json: ty.Dict[str, ty.Any], build_options: XnatBuildOptions
+    ) -> ty.List[str]:
 
         input_names = [i["name"] for i in cmd_json["inputs"]]
-        if self.internal_upload and not self.uses_internal_upload:
+        uses_internal_upload = self.uses_internal_upload(build_options)
+        if build_options.internal_upload and not uses_internal_upload:
             logger.info(
                 "Outputs of %s-level command '%s' will be uploaded via the API, as "
                 "internal upload isn't supported at that level",
@@ -255,7 +265,10 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
         # Set up output handlers and arguments
         cmd_args = []
         for sink in self.sinks:
-            if not is_fileset_or_union(sink.type) and not self.assessor_outputs:
+            if (
+                not is_fileset_or_union(sink.type)
+                and not build_options.assessor_outputs
+            ):
                 logger.debug("Skipping sink %s, not a fileset", sink.name)
                 continue
             sink_type = (
@@ -270,7 +283,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                 + sink.help
             )
             # Set the path to the
-            if self.uses_internal_upload and not is_optional(sink.type):
+            if uses_internal_upload and not is_optional(sink.type):
                 cmd_json["outputs"].append(
                     {
                         "name": sink.name,
@@ -323,7 +336,7 @@ class XnatCommand(ContainerCommand):  # type: ignore[misc]
                     + self._env_var_arg(cmd_json, "OUTPUT", sink.name, replacement_key)
                 )
 
-        if self.uses_internal_upload:
+        if uses_internal_upload:
             cmd_args.append("--internal-upload")
 
         return cmd_args

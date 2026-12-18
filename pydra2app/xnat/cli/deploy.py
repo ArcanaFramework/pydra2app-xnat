@@ -8,6 +8,8 @@ import click
 import xnat
 import yaml
 
+from pydra2app.core.cli import build_option_flags, pop_build_options
+from pydra2app.xnat.build_options import XnatBuildOptions
 from pydra2app.xnat.command import XnatCommand
 from pydra2app.xnat.image import XnatApp
 from pydra2app.xnat.reconcile import (
@@ -433,8 +435,14 @@ OUTPUT_PATH is the path to write the generated JSON to.
         "reference the image in the generated JSON. Overrides the one in the spec"
     ),
 )
+# The build options the image was built with, which aren't saved in the spec
+@build_option_flags(XnatBuildOptions)
 def make_command_json(
-    spec_path: Path, command_name: str, output_path: Path, org: ty.Optional[str]
+    spec_path: Path,
+    command_name: str,
+    output_path: Path,
+    org: ty.Optional[str],
+    **build_option_values: ty.Any,
 ) -> None:
     """Generate the command JSON for an XNAT command."""
     logging.info(
@@ -454,7 +462,9 @@ def make_command_json(
         spec["org"] = org
     app = XnatApp.load(spec)
     command: XnatCommand = app.command(command_name)
-    command_json = command.make_json()
+    build_options = pop_build_options(XnatBuildOptions, build_option_values)
+    assert isinstance(build_options, XnatBuildOptions)
+    command_json = command.make_json(build_options)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w") as f:
         json.dump(command_json, f, indent=4)
